@@ -105,8 +105,22 @@ def process_request(body: bytes, auth_header):
     return 200, {"service": service, "vault": str(vault_dir)}
 
 
+class IntakeServer(HTTPServer):
+    """HTTPServer that stays quiet about idle-connection timeouts."""
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (socket.timeout, TimeoutError, ConnectionResetError)):
+            return  # a client held a connection open and let it die — not an error
+        super().handle_error(request, client_address)
+
+
 class IntakeHandler(BaseHTTPRequestHandler):
     """POST /intake only. The request body is never logged."""
+
+    # Bound every connection read: a client that holds a connection
+    # open must never pin this on-demand process (it has to idle-exit).
+    timeout = 10
 
     def do_POST(self):
         if self.path.split("?")[0] != "/intake":
@@ -141,12 +155,12 @@ def _make_server():
     if os.environ.get("LISTEN_FDS"):
         # systemd socket activation: the listening socket arrives as fd 3.
         sock = socket.fromfd(3, socket.AF_INET, socket.SOCK_STREAM)
-        httpd = HTTPServer((BIND_HOST, BIND_PORT), IntakeHandler,
-                           bind_and_activate=False)
+        httpd = IntakeServer((BIND_HOST, BIND_PORT), IntakeHandler,
+                             bind_and_activate=False)
         httpd.socket = sock
         httpd.server_address = sock.getsockname()
         return httpd
-    return HTTPServer((BIND_HOST, BIND_PORT), IntakeHandler)
+    return IntakeServer((BIND_HOST, BIND_PORT), IntakeHandler)
 
 
 def main():
