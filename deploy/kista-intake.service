@@ -6,5 +6,9 @@ After=network.target
 ExecStart=/usr/bin/python3 %h/kista/scripts/kista_intake_server.py
 WorkingDirectory=%h/kista
 Environment=KISTA_INTAKE_IDLE_SECONDS=30
+# Under socket activation the bind comes from the .socket unit's
+# ListenStream (set at install time on this machine). For a direct
+# (non-socket) run, set the bind here instead, e.g.:
+# Environment=KISTA_INTAKE_HOST=<this machine's private address>
 NoNewPrivileges=true
 PrivateTmp=true

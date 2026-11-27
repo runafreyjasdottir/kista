@@ -1,8 +1,13 @@
 [Unit]
-Description=Kista Desk intake socket (tailnet interface only)
+Description=Kista Desk intake socket (bind address set at install time)
 
 [Socket]
-ListenStream=100.101.39.30:18711
+# TEMPLATE -- set the bind at install time, on the machine itself.
+# Replace __BIND_ADDRESS__ with this machine's own private interface
+# address (its tailnet or LAN address). No real address ships in this
+# repo: an address is install-time configuration, never code. The
+# port may be changed here too; keep it in step with the Desk page.
+ListenStream=__BIND_ADDRESS__:18711
 Accept=no
 
 [Install]
