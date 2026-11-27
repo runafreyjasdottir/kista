@@ -108,6 +108,12 @@ def process_request(body: bytes, auth_header):
 class IntakeServer(HTTPServer):
     """HTTPServer that stays quiet about idle-connection timeouts."""
 
+    requests_handled = 0
+
+    def process_request(self, request, client_address):
+        self.requests_handled += 1
+        super().process_request(request, client_address)
+
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
         if isinstance(exc, (socket.timeout, TimeoutError, ConnectionResetError)):
@@ -168,13 +174,18 @@ def main():
     httpd.socket.settimeout(5)
     deadline = time.monotonic() + IDLE_SECONDS
     while time.monotonic() < deadline:
+        before = httpd.requests_handled
         try:
             httpd.handle_request()
-            deadline = time.monotonic() + IDLE_SECONDS
         except (socket.timeout, TimeoutError):
             continue
         except KeyboardInterrupt:
             break
+        # Only a request that was actually served extends the idle
+        # window — handle_request also returns on its select timeout,
+        # and counting those would keep the process alive forever.
+        if httpd.requests_handled > before:
+            deadline = time.monotonic() + IDLE_SECONDS
     httpd.server_close()
 
 
