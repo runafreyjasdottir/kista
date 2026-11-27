@@ -24,8 +24,12 @@ Lowest demand: designed for systemd socket activation (see
 deploy/kista-intake.socket / .service). Idle = nothing running;
 a request starts the process, it answers, and it exits after a
 short idle window (KISTA_INTAKE_IDLE_SECONDS, default 30).
-Without socket activation it binds KISTA_INTAKE_HOST:KISTA_INTAKE_PORT
-(default 100.101.39.30:18711 \u2014 tailnet interface only).
+Without socket activation it binds the address from
+KISTA_INTAKE_HOST:KISTA_INTAKE_PORT (default 127.0.0.1:18711,
+loopback only). No real interface address is ever baked into
+this code: the bind is the operator's install-time configuration
+on their own machine (the env values above, or the socket
+unit's ListenStream) -- see the README's Kista Desk section.
 """
 
 import contextlib
@@ -50,8 +54,21 @@ MAX_BODY = 16384  # 16 KiB cap on the JSON body
 DEFAULT_AGENT = "yrsa"
 TOKEN_FILE = Path(os.environ.get(
     "KISTA_INTAKE_TOKEN_FILE", str(Path.home() / ".kista" / "intake.token")))
-BIND_HOST = os.environ.get("KISTA_INTAKE_HOST", "100.101.39.30")
-BIND_PORT = int(os.environ.get("KISTA_INTAKE_PORT", "18711"))
+DEFAULT_BIND_HOST = "127.0.0.1"  # loopback only; operators override via env
+DEFAULT_BIND_PORT = 18711
+
+
+def bind_address():
+    """(host, port) for a direct (non-socket-activated) run.
+
+    Read from the environment at call time: KISTA_INTAKE_HOST /
+    KISTA_INTAKE_PORT. The built-in default is loopback only -- a
+    real interface address is the operator's install-time
+    configuration on their own machine, never a code literal.
+    """
+    host = os.environ.get("KISTA_INTAKE_HOST", DEFAULT_BIND_HOST)
+    port = int(os.environ.get("KISTA_INTAKE_PORT", str(DEFAULT_BIND_PORT)))
+    return host, port
 IDLE_SECONDS = float(os.environ.get("KISTA_INTAKE_IDLE_SECONDS", "30"))
 
 
@@ -161,12 +178,12 @@ def _make_server():
     if os.environ.get("LISTEN_FDS"):
         # systemd socket activation: the listening socket arrives as fd 3.
         sock = socket.fromfd(3, socket.AF_INET, socket.SOCK_STREAM)
-        httpd = IntakeServer((BIND_HOST, BIND_PORT), IntakeHandler,
+        httpd = IntakeServer(bind_address(), IntakeHandler,
                              bind_and_activate=False)
         httpd.socket = sock
         httpd.server_address = sock.getsockname()
         return httpd
-    return IntakeServer((BIND_HOST, BIND_PORT), IntakeHandler)
+    return IntakeServer(bind_address(), IntakeHandler)
 
 
 def main():

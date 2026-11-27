@@ -74,3 +74,23 @@ class TestIntakeEndpoint:
         status, _ = srv.process_request(body, "Bearer test-token-123")
         assert status == 400
         assert not (cs.AGENTS_ROOT / "yrsa" / "vault.json.enc").exists()
+
+
+class TestBindConfiguration:
+    """v2.1.1: the bind is configuration, never a code literal.
+
+    Fixtures stay inside the loopback range on purpose: no real
+    interface address appears in this repo, tests included.
+    """
+
+    def test_default_bind_is_loopback(self, monkeypatch):
+        monkeypatch.delenv("KISTA_INTAKE_HOST", raising=False)
+        monkeypatch.delenv("KISTA_INTAKE_PORT", raising=False)
+        host, port = srv.bind_address()
+        assert host == "127.0.0.1"
+        assert port == 18711
+
+    def test_bind_comes_from_environment(self, monkeypatch):
+        monkeypatch.setenv("KISTA_INTAKE_HOST", "127.0.0.2")
+        monkeypatch.setenv("KISTA_INTAKE_PORT", "18712")
+        assert srv.bind_address() == ("127.0.0.2", 18712)

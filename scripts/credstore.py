@@ -74,7 +74,7 @@ except ImportError:
     )
     from cryptography.fernet import Fernet, InvalidToken
 
-__version__ = "2.1.0"
+__version__ = "2.1.1"
 
 DEFAULT_VAULT_DIR = Path.home() / ".hermes" / "credentials"
 AGENTS_ROOT = Path.home() / ".kista"

@@ -177,7 +177,13 @@ agent posts a request naming what credential is wanted, the human
 types the password into the page, and the secret lands in that
 agent's vault on this machine without the agent ever seeing it.
 
-- Binds only to the tailnet interface (default `100.101.39.30:18711`)
+- Binds only where the operator tells it to: no interface address
+  is hardcoded anywhere in this repo. The `deploy/kista-intake.socket`
+  unit ships as a template -- at install time, set its `ListenStream`
+  to the machine's own private interface address (tailnet or LAN).
+  Run directly (no socket activation), the server binds
+  `KISTA_INTAKE_HOST`:`KISTA_INTAKE_PORT` (default `127.0.0.1:18711`,
+  loopback only).
 - Bearer-token gate; the token lives in a chmod-600 file
   (`~/.kista/intake.token`), never in this repo or in logs
 - Replies carry only `{service, vault}` — never the secret
