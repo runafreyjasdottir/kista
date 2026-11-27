@@ -44,6 +44,9 @@ Usage:
   kista import <file> [--merge|--overwrite]
   kista init
   kista status
+  kista intake               # Store one entry from a JSON object on stdin
+  kista agent init <name>    # Initialize a per-agent vault (~/.kista/<name>)
+  kista agent list           # List per-agent vaults
   kista generate-password [--length N]
   kista repair
   kista --version
@@ -71,9 +74,62 @@ except ImportError:
     )
     from cryptography.fernet import Fernet, InvalidToken
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
-VAULT_DIR = Path(os.environ.get("KISTA_DIR", str(Path.home() / ".hermes" / "credentials")))
+DEFAULT_VAULT_DIR = Path.home() / ".hermes" / "credentials"
+AGENTS_ROOT = Path.home() / ".kista"
+
+# Name of the agent whose vault is active, when one is in play (else None).
+AGENT_NAME = None
+
+
+def _validate_agent_name(name: str) -> str:
+    """Validate an agent name for use as a vault directory name."""
+    if not name or not all(c.isalnum() or c in "-_" for c in name):
+        raise ValueError(
+            f"Invalid agent name '{name}': use letters, digits, '-' or '_' only"
+        )
+    return name
+
+
+def _agent_vault_dir(name: str) -> Path:
+    """Vault directory for an agent: ~/.kista/<name>."""
+    return AGENTS_ROOT / _validate_agent_name(name)
+
+
+def _resolve_vault_dir(agent: str = None) -> Path:
+    """Resolve the active vault directory.
+
+    Precedence: the KISTA_DIR env var always wins; then an explicit
+    agent name (--agent flag or the intake 'agent' field); then the
+    KISTA_AGENT env var; otherwise the default vault
+    (~/.hermes/credentials).
+    """
+    global AGENT_NAME
+    kista_dir = os.environ.get("KISTA_DIR")
+    if kista_dir:
+        AGENT_NAME = None
+        return Path(kista_dir)
+    chosen = agent or os.environ.get("KISTA_AGENT")
+    if chosen:
+        AGENT_NAME = _validate_agent_name(chosen)
+        return AGENTS_ROOT / AGENT_NAME
+    AGENT_NAME = None
+    return DEFAULT_VAULT_DIR
+
+
+def _set_vault_dir(path: Path) -> None:
+    """Rebind the module-level vault path constants to a new directory."""
+    global VAULT_DIR, VAULT_KEY, VAULT_FILE, VAULT_META, VAULT_CONFIG, BACKUP_DIR
+    VAULT_DIR = path
+    VAULT_KEY = VAULT_DIR / ".vault_key"
+    VAULT_FILE = VAULT_DIR / "vault.json.enc"
+    VAULT_META = VAULT_DIR / "vault_meta.json"
+    VAULT_CONFIG = VAULT_DIR / "config.json"
+    BACKUP_DIR = VAULT_DIR / "backups"
+
+
+VAULT_DIR = _resolve_vault_dir()
 VAULT_KEY = VAULT_DIR / ".vault_key"
 VAULT_FILE = VAULT_DIR / "vault.json.enc"
 VAULT_META = VAULT_DIR / "vault_meta.json"
@@ -216,9 +272,25 @@ ENTRY_TYPE_SCHEMAS = {
 SENSITIVE_FILE_TYPES = {"sshkey", "certificate"}
 
 
+def _chmod_700(path: Path) -> None:
+    """Set directory permissions to 700 (owner only), cross-platform safe."""
+    try:
+        path.chmod(0o700)
+    except (OSError, NotImplementedError):
+        # On Windows or restricted filesystems, chmod may fail or be a no-op
+        pass
+
+
 def _ensure_dir() -> None:
-    """Ensure the vault directory exists."""
+    """Ensure the vault directory exists.
+
+    A newly created vault directory is tightened to 0700 (owner only):
+    a vault is private by default. Existing directories are untouched.
+    """
+    created = not VAULT_DIR.exists()
     VAULT_DIR.mkdir(parents=True, exist_ok=True)
+    if created:
+        _chmod_700(VAULT_DIR)
 
 
 def _chmod_600(path: Path) -> None:
@@ -460,6 +532,7 @@ def _save_vault(vault: dict, key: bytes) -> None:
         "kista_version": __version__,
     }
     _atomic_write(VAULT_META, json.dumps(meta, indent=2).encode())
+    _chmod_600(VAULT_META)
 
 
 def _auto_backup(encrypted_data: bytes) -> None:
@@ -525,14 +598,15 @@ def _has_password_source(args) -> bool:
     return bool(
         (hasattr(args, "password_file") and args.password_file)
         or (hasattr(args, "password_env") and args.password_env)
+        or (hasattr(args, "password_stdin") and args.password_stdin)
         or (hasattr(args, "password") and args.password)
     )
 
 
 def _resolve_password(args) -> str:
-    """Resolve password from --password-file, --password-env, --password, or stdin.
+    """Resolve password from --password-file, --password-env, --password-stdin, --password, or a tty prompt.
 
-    Priority: --password-file > --password-env > --password > stdin prompt (add only)
+    Priority: --password-file > --password-env > --password-stdin > --password > tty prompt (add only)
     Returns empty string if no password source provided (for update, this means "don't change").
     """
     if hasattr(args, "password_file") and args.password_file:
@@ -550,6 +624,10 @@ def _resolve_password(args) -> str:
             )
             sys.exit(1)
         return pw
+    if hasattr(args, "password_stdin") and args.password_stdin:
+        # Agent-friendly: the secret travels on stdin only — never in
+        # argv, shell history, or a temp file. Strip only the line ending.
+        return sys.stdin.read().rstrip("\r\n")
     if hasattr(args, "password") and args.password:
         return args.password
     # No password provided via any method — prompt for 'add' command only
@@ -1338,6 +1416,8 @@ def cmd_status(args) -> None:
     """Show vault status."""
     _ensure_dir()
     print(f"Vault directory: {VAULT_DIR}")
+    if AGENT_NAME:
+        print(f"Agent: {AGENT_NAME}")
     print(f"Key file: {VAULT_KEY} ({'exists' if VAULT_KEY.exists() else 'MISSING'})")
     print(f"Data file: {VAULT_FILE} ({'exists' if VAULT_FILE.exists() else 'empty'})")
     print(f"Kista version: {__version__}")
@@ -1923,6 +2003,117 @@ def cmd_config(args) -> None:
         print("Usage: kista config [set|get|list] [key] [value]")
 
 
+def cmd_agent(args) -> None:
+    """Manage per-agent vaults under ~/.kista/<name>."""
+    global AGENT_NAME
+    action = getattr(args, "agent_action", None)
+    if action == "init":
+        try:
+            target = _agent_vault_dir(args.name)
+        except ValueError as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            sys.exit(1)
+        AGENT_NAME = args.name
+        _set_vault_dir(target)
+        cmd_init(args)
+        return
+    if action == "list":
+        if not AGENTS_ROOT.exists():
+            print(f"No agent vaults yet ({AGENTS_ROOT} does not exist).")
+            return
+        found = []
+        for child in sorted(AGENTS_ROOT.iterdir()):
+            if not child.is_dir():
+                continue
+            if not ((child / ".vault_key").exists() or (child / "vault_meta.json").exists()):
+                continue
+            total = "?"
+            meta_path = child / "vault_meta.json"
+            if meta_path.exists():
+                try:
+                    total = json.loads(meta_path.read_text()).get("total_entries", "?")
+                except (json.JSONDecodeError, OSError):
+                    total = "?"
+            found.append((child.name, total, child))
+        if not found:
+            print(f"No agent vaults under {AGENTS_ROOT}.")
+            return
+        print(f"Agent vaults under {AGENTS_ROOT}:")
+        for name, total, path in found:
+            print(f"  {name} — {total} entries — {path}")
+        return
+    print("Usage: kista agent {init <name>|list}", file=sys.stderr)
+    sys.exit(1)
+
+
+def store_intake(payload) -> tuple:
+    """Validate and store one intake payload dict.
+
+    Returns (service, vault_dir). Raises ValueError with a clean
+    message on any validation failure — in that case nothing is
+    stored. Shared by cmd_intake (CLI) and the Kista Desk endpoint
+    (scripts/kista_intake_server.py) so both roads store identically.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("expected one JSON object")
+    service = payload.get("service")
+    if not service or not isinstance(service, str):
+        raise ValueError("'service' is required")
+    agent = payload.get("agent")
+    if agent and not os.environ.get("KISTA_DIR"):
+        _set_vault_dir(_resolve_vault_dir(agent))
+    entry_type = payload.get("type") or "credential"
+    if entry_type not in ENTRY_TYPE_SCHEMAS:
+        raise ValueError(f"unknown type '{entry_type}'")
+    tags = payload.get("tags")
+    if isinstance(tags, list):
+        tags = ",".join(str(t) for t in tags)
+    ns = argparse.Namespace(
+        command="intake",
+        service=service,
+        entry_type=entry_type,
+        username=payload.get("username"),
+        password=payload.get("password"),
+        password_file=None,
+        password_env=None,
+        password_stdin=False,
+        email=payload.get("email"),
+        url=payload.get("url"),
+        notes=payload.get("notes"),
+        tags=tags,
+        force=bool(payload.get("force", False)),
+    )
+    try:
+        cmd_add(ns)
+    except SystemExit as exc:
+        # cmd_add exits on duplicates / missing required fields —
+        # in both cases before anything is written.
+        raise ValueError("entry already exists or required fields are missing") from exc
+    return service, VAULT_DIR
+
+
+def cmd_intake(args) -> None:
+    """Store one entry from a single JSON object read on stdin.
+
+    The agent intake road: a credential handed to an agent in chat can
+    be filed directly into a vault — the secret travels only on stdin,
+    never through argv, shell history, or a temp file, and is never
+    echoed back. Confirmation prints only the service and vault path.
+    """
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        print("✗ intake: invalid JSON on stdin — nothing stored", file=sys.stderr)
+        sys.exit(1)
+    try:
+        service, vault_dir = store_intake(payload)
+    except ValueError as exc:
+        print(f"✗ intake: {exc} — nothing stored", file=sys.stderr)
+        sys.exit(1)
+    print(f"  Vault: {vault_dir}")
+
+
 def _add_type_args(parser, entry_type) -> None:
     """Add type-specific arguments to an argparse subparser."""
     if entry_type == "apikey":
@@ -2040,6 +2231,9 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--agent", metavar="NAME",
+                        help="Use the named agent's vault (~/.kista/<NAME>); "
+                             "KISTA_DIR, when set, still wins")
 
     sub = parser.add_subparsers(dest="command")
 
@@ -2059,6 +2253,8 @@ def main():
     p_add.add_argument("--password", "-p", help="Password (insecure: visible in process list)")
     p_add.add_argument("--password-file", help="Read password from file (secure)")
     p_add.add_argument("--password-env", help="Read password from environment variable (secure)")
+    p_add.add_argument("--password-stdin", action="store_true",
+                       help="Read password from stdin (secure: never in argv, history, or a temp file)")
     p_add.add_argument("--email", "-e", help="Email address")
     p_add.add_argument("--url", help="Service URL")
     p_add.add_argument("--notes", "-n", help="Additional notes")
@@ -2309,7 +2505,26 @@ def main():
     p_config_get.add_argument("config_key", help="Configuration key")
     config_sub.add_parser("list", help="List all configuration values")
 
+    # intake (agent intake road: one JSON object on stdin)
+    sub.add_parser("intake", help="Store one entry from a JSON object on stdin (agent intake)")
+
+    # agent (per-agent vaults)
+    p_agent = sub.add_parser("agent", help="Manage per-agent vaults (~/.kista/<name>)")
+    agent_sub = p_agent.add_subparsers(dest="agent_action")
+    p_agent_init = agent_sub.add_parser("init", help="Initialize a vault for an agent")
+    p_agent_init.add_argument("name", help="Agent name (letters, digits, '-' or '_')")
+    agent_sub.add_parser("list", help="List agent vaults")
+
     args = parser.parse_args()
+
+    # Per-agent vault selection: --agent beats KISTA_AGENT; KISTA_DIR
+    # (already applied at import) always wins.
+    if getattr(args, "agent", None) and not os.environ.get("KISTA_DIR"):
+        try:
+            _set_vault_dir(_resolve_vault_dir(args.agent))
+        except ValueError as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            sys.exit(1)
 
     if not args.command:
         parser.print_help()
@@ -2372,6 +2587,8 @@ def main():
         "add-soul": cmd_add_soul,
         "add-cron-backup": cmd_add_cron_backup,
         "config": cmd_config,
+        "intake": cmd_intake,
+        "agent": cmd_agent,
     }
 
     # Handle special commands

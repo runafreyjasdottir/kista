@@ -1379,7 +1379,7 @@ class TestVersionFlag:
             capture_output=True, text=True
         )
         assert result.returncode == 0
-        assert "2.0.0" in result.stdout
+        assert "2.1.0" in result.stdout
 
 
 class TestSubprocessInstall:
@@ -2065,3 +2065,148 @@ class TestStatusTypeCount:
         assert "credential" in output
         assert "apikey" in output
         assert "note" in output
+
+# ---- v2.1.0: per-agent vaults, secure-by-default permissions, intake ----
+
+REPO_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "credstore.py"
+
+
+def _run_cli(argv, home, env_extra=None, input_text=None):
+    """Run the repo's credstore.py as a subprocess with a staged HOME."""
+    env = dict(os.environ)
+    env["HOME"] = str(home)
+    env.pop("KISTA_DIR", None)
+    env.pop("KISTA_AGENT", None)
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(
+        [sys.executable, str(REPO_SCRIPT)] + argv,
+        capture_output=True, text=True, env=env, input=input_text,
+    )
+
+
+def _mode(path):
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+class TestInitPermissions:
+    """v2.1.0: a fresh vault is private by default."""
+
+    def test_init_permissions(self, tmp_path):
+        vault = tmp_path / "vault"
+        result = _run_cli(["init"], tmp_path, {"KISTA_DIR": str(vault)})
+        assert result.returncode == 0
+        assert _mode(vault) == 0o700
+        assert _mode(vault / ".vault_key") == 0o600
+        assert _mode(vault / "vault.json.enc") == 0o600
+        assert _mode(vault / "vault_meta.json") == 0o600
+
+    def test_config_file_permissions(self, tmp_path):
+        vault = tmp_path / "vault"
+        env = {"KISTA_DIR": str(vault)}
+        assert _run_cli(["init"], tmp_path, env).returncode == 0
+        assert _run_cli(["config", "set", "k", "v"], tmp_path, env).returncode == 0
+        assert _mode(vault / "config.json") == 0o600
+
+
+class TestAgentVaults:
+    """v2.1.0: first-class per-agent vaults under ~/.kista/<name>."""
+
+    def test_agent_init_and_status(self, tmp_path):
+        result = _run_cli(["agent", "init", "yrsa"], tmp_path)
+        assert result.returncode == 0
+        assert (tmp_path / ".kista" / "yrsa" / ".vault_key").exists()
+        status = _run_cli(["--agent", "yrsa", "status"], tmp_path)
+        assert status.returncode == 0
+        assert "Agent: yrsa" in status.stdout
+        assert str(tmp_path / ".kista" / "yrsa") in status.stdout
+
+    def test_kista_agent_env(self, tmp_path):
+        assert _run_cli(["agent", "init", "yrsa"], tmp_path).returncode == 0
+        status = _run_cli(["status"], tmp_path, {"KISTA_AGENT": "yrsa"})
+        assert "Agent: yrsa" in status.stdout
+
+    def test_kista_dir_wins_over_agent(self, tmp_path):
+        elsewhere = tmp_path / "elsewhere"
+        status = _run_cli(["--agent", "yrsa", "status"], tmp_path,
+                          {"KISTA_DIR": str(elsewhere)})
+        assert str(elsewhere) in status.stdout
+        assert "Agent:" not in status.stdout
+
+    def test_agent_list(self, tmp_path):
+        assert _run_cli(["agent", "init", "yrsa"], tmp_path).returncode == 0
+        assert _run_cli(["agent", "init", "bob"], tmp_path).returncode == 0
+        listing = _run_cli(["agent", "list"], tmp_path)
+        assert listing.returncode == 0
+        assert "yrsa" in listing.stdout
+        assert "bob" in listing.stdout
+
+    def test_invalid_agent_name_rejected(self, tmp_path):
+        result = _run_cli(["--agent", "../evil", "status"], tmp_path)
+        assert result.returncode != 0
+
+
+class TestPasswordStdin:
+    """v2.1.0: add --password-stdin keeps the secret off argv entirely."""
+
+    def test_add_with_password_stdin(self, tmp_path):
+        vault = tmp_path / "vault"
+        env = {"KISTA_DIR": str(vault)}
+        assert _run_cli(["init"], tmp_path, env).returncode == 0
+        added = _run_cli(["add", "mail", "--username", "u", "--password-stdin"],
+                         tmp_path, env, input_text="s3cret-pw\n")
+        assert added.returncode == 0
+        got = _run_cli(["get", "mail"], tmp_path, env)
+        assert got.returncode == 0
+        assert json.loads(got.stdout)["password"] == "s3cret-pw"
+
+
+class TestIntake:
+    """v2.1.0: kista intake \u2014 one JSON object on stdin, secret never echoed."""
+
+    def test_intake_round_trip_and_no_echo(self, tmp_path):
+        vault = tmp_path / "vault"
+        env = {"KISTA_DIR": str(vault)}
+        payload = json.dumps({
+            "service": "github", "username": "yrsa",
+            "password": "intake-pw-7", "email": "y@example.com",
+            "url": "https://github.com", "tags": ["code", "work"],
+        })
+        result = _run_cli(["intake"], tmp_path, env, input_text=payload)
+        assert result.returncode == 0
+        assert "intake-pw-7" not in result.stdout
+        assert "intake-pw-7" not in result.stderr
+        assert "github" in result.stdout
+        assert str(vault) in result.stdout
+        got = _run_cli(["get", "github"], tmp_path, env)
+        entry = json.loads(got.stdout)
+        assert entry["password"] == "intake-pw-7"
+        assert entry["username"] == "yrsa"
+        assert entry["tags"] == ["code", "work"]
+
+    def test_intake_malformed_json_stores_nothing(self, tmp_path):
+        vault = tmp_path / "vault"
+        env = {"KISTA_DIR": str(vault)}
+        result = _run_cli(["intake"], tmp_path, env, input_text="{not json")
+        assert result.returncode != 0
+        assert "invalid JSON" in result.stderr
+        got = _run_cli(["get", "github"], tmp_path, env)
+        assert got.returncode != 0
+
+    def test_intake_missing_service_stores_nothing(self, tmp_path):
+        vault = tmp_path / "vault"
+        env = {"KISTA_DIR": str(vault)}
+        result = _run_cli(["intake"], tmp_path, env,
+                          input_text=json.dumps({"username": "x"}))
+        assert result.returncode != 0
+        assert not (vault / "vault.json.enc").exists()
+
+    def test_intake_agent_field_selects_vault(self, tmp_path):
+        payload = json.dumps({"service": "s1", "password": "p1", "agent": "yrsa"})
+        result = _run_cli(["intake"], tmp_path, input_text=payload)
+        assert result.returncode == 0
+        agent_vault = tmp_path / ".kista" / "yrsa"
+        assert str(agent_vault) in result.stdout
+        got = _run_cli(["--agent", "yrsa", "get", "s1"], tmp_path)
+        assert json.loads(got.stdout)["password"] == "p1"
