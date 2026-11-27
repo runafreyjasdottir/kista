@@ -236,6 +236,14 @@ IMPORT:  source file ──read──► _decrypt(src_bytes, current_key)
 
 **Invariant:** `.vault_key` and `vault.json.enc` MUST be mode 600/400 (owner-read-write only). `vault_meta.json` is intentionally readable — it contains no secrets.
 
+**v2.1.0 note:** vault creation is now private by default — a newly
+created vault directory is mode 700, and `vault_meta.json` is written
+mode 600 on every save (it still contains no secrets; the tightening
+is defence in depth). Per-agent vaults live under `~/.kista/<agent>/`
+with the same layout, one independent Fernet key per agent. Vault
+selection precedence: `KISTA_DIR` > `--agent` / intake `agent` field
+> `KISTA_AGENT` > the default vault.
+
 ---
 
 ## 5. Security Model
@@ -274,6 +282,8 @@ IMPORT:  source file ──read──► _decrypt(src_bytes, current_key)
 | Bitwarden | None (kista is the alternative) | — |
 | credential-rotation skill | `kista update <svc> --password NEW` after rotation | Two-way |
 | Email providers | `kista add email-* --email ... --password ...` | One-way (store) |
+| Agent chat intake | `kista intake` (one JSON object on stdin) or `add --password-stdin` | One-way (store); secret travels on stdin only, never echoed |
+| Kista Desk page | `scripts/kista_intake_server.py` — POST `/intake`, bearer token from a 0600 file, socket-activated (see `deploy/`) | One-way (store); reply is `{service, vault}` only |
 
 ---
 

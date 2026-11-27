@@ -120,6 +120,7 @@ kista status                        # Vault status
 - **Secure input**: Sensitive data read from files (`--password-file`, `--key-file`, `--cert-file`) or environment variables, never exposed in process lists
 - **Atomic writes**: Uses temp file + `os.replace()` to prevent data corruption on crash
 - **Key protection**: Refuses to regenerate encryption key if vault data exists, preventing accidental data loss
+- **Private by default (v2.1.0)**: A newly created vault directory is mode 700, and `vault_meta.json` is written mode 600 like the key and the vault itself
 
 ## Vault Location
 
@@ -129,6 +130,61 @@ Override with `KISTA_DIR` environment variable:
 ```bash
 export KISTA_DIR=/custom/path/to/vault
 ```
+
+### Per-Agent Vaults (v2.1.0)
+
+Several AI agents can share one Kista installation while keeping
+completely separate vaults — each agent has her own directory, her
+own encryption key, and her own entries:
+
+```bash
+kista agent init yrsa        # create ~/.kista/yrsa (own key, own vault)
+kista agent list             # list the agent vaults under ~/.kista
+kista --agent yrsa status    # work in yrsa's vault
+kista --agent yrsa add github --username yrsa --password-stdin
+```
+
+The vault is chosen in this order: `KISTA_DIR` (when set, it always
+wins), then `--agent NAME`, then the `KISTA_AGENT` environment
+variable, then the default vault above. Agent names are simple:
+letters, digits, `-` or `_`.
+
+## Filing Credentials from an Agent
+
+When a credential is handed to an agent in chat, it can be filed
+straight into a vault without the secret ever touching a temporary
+file, shell history, or a command line. The `intake` command reads
+ONE JSON object from stdin:
+
+```bash
+echo '{"service": "github", "username": "yrsa", "password": "...", "agent": "yrsa"}' | kista intake
+```
+
+Fields: `service` (required), `username`, `password`, `email`,
+`url`, `notes`, `tags`, `type` (default `credential`), and `agent`
+(which agent's vault to file it in). Intake prints only the service
+name and the vault path as confirmation — never the secret — and
+malformed JSON is rejected with a clean error and nothing stored.
+For a plain password without JSON, `kista add <service>
+--password-stdin` reads just the password from stdin.
+
+## Kista Desk Endpoint
+
+`scripts/kista_intake_server.py` is a tiny stdlib-only HTTP endpoint
+that accepts the same intake JSON over POST `/intake` and stores it
+through the same code path. It exists for the Kista Desk page: an
+agent posts a request naming what credential is wanted, the human
+types the password into the page, and the secret lands in that
+agent's vault on this machine without the agent ever seeing it.
+
+- Binds only to the tailnet interface (default `100.101.39.30:18711`)
+- Bearer-token gate; the token lives in a chmod-600 file
+  (`~/.kista/intake.token`), never in this repo or in logs
+- Replies carry only `{service, vault}` — never the secret
+- Socket-activated systemd user units live in `deploy/`
+  (`kista-intake.socket` / `kista-intake.service`): idle means
+  nothing is running; a request starts the endpoint, it answers,
+  and exits
 
 ## License
 
