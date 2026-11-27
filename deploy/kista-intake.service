@@ -1,0 +1,10 @@
+[Unit]
+Description=Kista Desk intake endpoint (socket-activated, on-demand)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/kista/scripts/kista_intake_server.py
+WorkingDirectory=%h/kista
+Environment=KISTA_INTAKE_IDLE_SECONDS=30
+NoNewPrivileges=true
+PrivateTmp=true

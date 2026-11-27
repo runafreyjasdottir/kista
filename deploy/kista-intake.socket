@@ -1,0 +1,9 @@
+[Unit]
+Description=Kista Desk intake socket (tailnet interface only)
+
+[Socket]
+ListenStream=100.101.39.30:18711
+Accept=no
+
+[Install]
+WantedBy=sockets.target
